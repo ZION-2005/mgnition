@@ -1489,6 +1489,7 @@ def root():
                 "/feedback/click",
                 "/recommend",
                 "/public/promotions",
+                "/public/car-of-the-month",
                 "/public/admin-models",
                 "/admin/analytics",
                 "/admin/bookings",
@@ -2018,10 +2019,96 @@ def public_best_sellers():
     return jsonify({"best_sellers": [dict(r) for r in rows]})
 
 
+@app.get("/public/car-of-the-month")
+def public_car_of_the_month():
+    now = utc_now()
+    period = f"{now.year:04d}-{now.month:02d}"
+
+    rows = get_db().execute(
+        """
+        SELECT variant_key, model, variant, year, created_at
+        FROM saved_variants
+        """
+    ).fetchall()
+
+    if not rows:
+        return jsonify({"scope": "monthly", "period": period, "cars": []})
+
+    month_counts = {}
+    all_counts = {}
+    row_meta = {}
+
+    for r in rows:
+        vk = clean_str(r["variant_key"]) or variant_key_from_values(r["model"], r["variant"], r["year"])
+        if not vk:
+            continue
+        all_counts[vk] = all_counts.get(vk, 0) + 1
+        if vk not in row_meta:
+            row_meta[vk] = {
+                "model": clean_str(r["model"]),
+                "variant": clean_str(r["variant"]),
+                "year": clean_str(r["year"]),
+            }
+        ts = parse_iso(r["created_at"])
+        if ts and ts.year == now.year and ts.month == now.month:
+            month_counts[vk] = month_counts.get(vk, 0) + 1
+
+    counts = month_counts if month_counts else all_counts
+    scope = "monthly" if month_counts else "all_time"
+    vmap = variant_lookup()
+
+    top_rows = sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:1]
+    cars = []
+    for vk, cnt in top_rows:
+        v = vmap.get(vk, {})
+        meta = row_meta.get(vk, {})
+        price_thb = safe_float(v.get("price_thb"), 0)
+        price_label = fmt_price(price_thb) if price_thb else ""
+        cars.append(
+            {
+                "variant_key": vk,
+                "model": clean_str(v.get("model")) or meta.get("model", ""),
+                "variant": clean_str(v.get("variant")) or meta.get("variant", ""),
+                "year": clean_str(v.get("year")) or meta.get("year", ""),
+                "price": price_label,
+                "starting_price": price_label,
+                "fuel": clean_str(v.get("fuel_type")),
+                "seats": str(v.get("seats") or ""),
+                "bodyType": clean_str(v.get("body_type")),
+                "imagePageUrl": clean_str(v.get("image_url")),
+                "save_count": int(cnt),
+            }
+        )
+
+    return jsonify({"scope": scope, "period": period, "cars": cars})
+
+
 @app.get("/admin/analytics")
 @admin_required
 def admin_analytics():
     db = get_db()
+    start_date_raw = clean_str(request.args.get("start_date"))
+    end_date_raw = clean_str(request.args.get("end_date"))
+    granularity = clean_str(request.args.get("granularity")).lower() or "day"
+    if granularity not in {"day", "week", "month"}:
+        granularity = "day"
+    try:
+        top_n = int(request.args.get("top_n") or 5)
+    except Exception:
+        top_n = 5
+    top_n = max(1, min(top_n, 10))
+
+    def parse_ymd(raw):
+        if not raw:
+            return None
+        try:
+            return datetime.strptime(raw, "%Y-%m-%d")
+        except Exception:
+            return None
+
+    start_dt = parse_ymd(start_date_raw)
+    end_dt_inclusive = parse_ymd(end_date_raw)
+    end_dt = end_dt_inclusive + timedelta(days=1) if end_dt_inclusive else None
 
     top_clicks = db.execute(
         """
@@ -2029,36 +2116,6 @@ def admin_analytics():
         FROM user_feedback
         WHERE event_type = 'click'
         GROUP BY variant_key
-        ORDER BY cnt DESC
-        LIMIT 10
-        """
-    ).fetchall()
-
-    top_saves = db.execute(
-        """
-        SELECT variant_key, COUNT(*) AS cnt
-        FROM user_feedback
-        WHERE event_type = 'save'
-        GROUP BY variant_key
-        ORDER BY cnt DESC
-        LIMIT 10
-        """
-    ).fetchall()
-
-    top_bookings = db.execute(
-        """
-        SELECT
-            CASE
-              WHEN COALESCE(variant_key, '') = '' THEN COALESCE(model, 'Unknown')
-              ELSE variant_key
-            END AS variant_key,
-            COUNT(*) AS cnt
-        FROM bookings
-        GROUP BY
-            CASE
-              WHEN COALESCE(variant_key, '') = '' THEN COALESCE(model, 'Unknown')
-              ELSE variant_key
-            END
         ORDER BY cnt DESC
         LIMIT 10
         """
@@ -2121,6 +2178,120 @@ def admin_analytics():
 
     conv.sort(key=lambda x: x["conversion_rate"], reverse=True)
 
+    def in_selected_range(ts):
+        if not ts:
+            return False
+        if start_dt and ts < start_dt:
+            return False
+        if end_dt and ts >= end_dt:
+            return False
+        return True
+
+    filtered_saves = []
+    save_counts_by_variant = {}
+    for s in saves:
+        ts = parse_iso(s["created_at"])
+        if not in_selected_range(ts):
+            continue
+        vk = clean_str(s["variant_key"])
+        if not vk:
+            continue
+        filtered_saves.append((ts, vk))
+        save_counts_by_variant[vk] = save_counts_by_variant.get(vk, 0) + 1
+
+    top_saved_pairs = sorted(save_counts_by_variant.items(), key=lambda x: (-x[1], x[0]))[:10]
+    top_saves = [{"variant_key": vk, "cnt": cnt} for vk, cnt in top_saved_pairs]
+
+    top_series_variants = [vk for vk, _ in sorted(save_counts_by_variant.items(), key=lambda x: (-x[1], x[0]))[:top_n]]
+
+    bookings_rows = db.execute("SELECT variant_key, model, created_at FROM bookings").fetchall()
+    filtered_bookings = []
+    booking_counts_by_variant = {}
+    for b in bookings_rows:
+        ts = parse_iso(b["created_at"])
+        if not in_selected_range(ts):
+            continue
+        vk = clean_str(b["variant_key"]) or clean_str(b["model"]) or "Unknown"
+        filtered_bookings.append((ts, vk))
+        booking_counts_by_variant[vk] = booking_counts_by_variant.get(vk, 0) + 1
+
+    top_booking_pairs = sorted(booking_counts_by_variant.items(), key=lambda x: (-x[1], x[0]))[:10]
+    top_bookings = [{"variant_key": vk, "cnt": cnt} for vk, cnt in top_booking_pairs]
+    top_booking_series_variants = [vk for vk, _ in sorted(booking_counts_by_variant.items(), key=lambda x: (-x[1], x[0]))[:top_n]]
+
+    def bucket_key(ts):
+        if granularity == "week":
+            week_start = (ts - timedelta(days=ts.weekday())).date()
+            return week_start.isoformat()
+        if granularity == "month":
+            return f"{ts.year:04d}-{ts.month:02d}-01"
+        return ts.date().isoformat()
+
+    bucket_counts = {}
+    for ts, vk in filtered_saves:
+        bk = bucket_key(ts)
+        if bk not in bucket_counts:
+            bucket_counts[bk] = {}
+        bucket_counts[bk][vk] = bucket_counts[bk].get(vk, 0) + 1
+
+    def month_start(dt):
+        return datetime(dt.year, dt.month, 1)
+
+    def next_month(dt):
+        if dt.month == 12:
+            return datetime(dt.year + 1, 1, 1)
+        return datetime(dt.year, dt.month + 1, 1)
+
+    selected_buckets = sorted(bucket_counts.keys())
+    if start_dt and end_dt:
+        if granularity == "month":
+            cursor = month_start(start_dt)
+            limit = end_dt
+            selected_buckets = []
+            while cursor < limit:
+                selected_buckets.append(cursor.date().isoformat())
+                cursor = next_month(cursor)
+        elif granularity == "week":
+            cursor = start_dt - timedelta(days=start_dt.weekday())
+            limit = end_dt
+            selected_buckets = []
+            while cursor < limit:
+                selected_buckets.append(cursor.date().isoformat())
+                cursor = cursor + timedelta(days=7)
+        else:
+            cursor = start_dt
+            limit = end_dt
+            selected_buckets = []
+            while cursor < limit:
+                selected_buckets.append(cursor.date().isoformat())
+                cursor = cursor + timedelta(days=1)
+
+    series = []
+    for vk in top_series_variants:
+        series.append(
+            {
+                "variant_key": vk,
+                "counts": [int(bucket_counts.get(bk, {}).get(vk, 0)) for bk in selected_buckets],
+            }
+        )
+
+    booked_bucket_counts = {}
+    for ts, vk in filtered_bookings:
+        bk = bucket_key(ts)
+        if bk not in booked_bucket_counts:
+            booked_bucket_counts[bk] = {}
+        booked_bucket_counts[bk][vk] = booked_bucket_counts[bk].get(vk, 0) + 1
+
+    booked_selected_buckets = selected_buckets if selected_buckets else sorted(booked_bucket_counts.keys())
+    booked_series = []
+    for vk in top_booking_series_variants:
+        booked_series.append(
+            {
+                "variant_key": vk,
+                "counts": [int(booked_bucket_counts.get(bk, {}).get(vk, 0)) for bk in booked_selected_buckets],
+            }
+        )
+
     imp_counts = {}
     save_counts = {}
 
@@ -2157,10 +2328,26 @@ def admin_analytics():
     return jsonify(
         {
             "top_clicked_variants": [dict(r) for r in top_clicks],
-            "top_saved_variants": [dict(r) for r in top_saves],
-            "top_booked_variants": [dict(r) for r in top_bookings],
+            "top_saved_variants": top_saves,
+            "top_booked_variants": top_bookings,
             "conversion_by_quiz_segment": conv[:20],
             "impressions_saves_trend": trend,
+            "saved_variants_timeseries": {
+                "granularity": granularity,
+                "buckets": selected_buckets,
+                "series": series,
+            },
+            "booked_cars_timeseries": {
+                "granularity": granularity,
+                "buckets": booked_selected_buckets,
+                "series": booked_series,
+            },
+            "filters": {
+                "start_date": start_date_raw or None,
+                "end_date": end_date_raw or None,
+                "top_n": top_n,
+                "granularity": granularity,
+            },
         }
     )
 

@@ -183,6 +183,31 @@ function buildQuizReasons(answers = {}, car = {}) {
   return reasons.filter(Boolean).slice(0, 3);
 }
 
+function toReasonSnippet(reason = '') {
+  const cleaned = String(reason || '').replace(/\s+/g, ' ').trim();
+  return cleaned.replace(/[.!?]+$/g, '').trim();
+}
+
+function toPrimaryReasonClause(reason = '') {
+  const snippet = toReasonSnippet(reason);
+  if (!snippet) return '';
+  const firstClause = snippet.split(',')[0].split(' and ')[0].trim();
+  if (!firstClause) return '';
+  return firstClause.charAt(0).toUpperCase() + firstClause.slice(1);
+}
+
+function buildRecommendationTitle(cars = []) {
+  const topReason = (cars || [])
+    .flatMap((car) => (Array.isArray(car?.explanation?.top_reasons) ? car.explanation.top_reasons : []))
+    .map((reason) => toPrimaryReasonClause(reason))
+    .find(Boolean);
+
+  if (topReason) {
+    return `Recommended only for you because ${topReason}`;
+  }
+  return 'Recommended only for you because your preferences align with these models';
+}
+
 function extractColorImageMap(row) {
   if (!row || typeof row !== 'object') return {};
   if (row.Color_Images && typeof row.Color_Images === 'object') return row.Color_Images;
@@ -298,6 +323,62 @@ function fmtNumber(v) {
   const n = Number(v);
   if (Number.isNaN(n)) return String(v || 'N/A');
   return n.toLocaleString();
+}
+
+function toDateInputValue(dateObj) {
+  const d = new Date(dateObj);
+  const offsetMs = d.getTimezoneOffset() * 60 * 1000;
+  return new Date(d.getTime() - offsetMs).toISOString().slice(0, 10);
+}
+
+function daysAgoInputValue(days) {
+  const d = new Date();
+  d.setDate(d.getDate() - days);
+  return toDateInputValue(d);
+}
+
+function modelPriceLabel(price = '') {
+  const numericPrice = priceToNumber(price);
+  if (numericPrice > 0) return `Starting from ฿${fmtNumber(numericPrice)}`;
+  return `Starting from ${String(price || 'N/A')}`;
+}
+
+function isEvChoice(value = '') {
+  const lower = String(value || '').toLowerCase();
+  return (lower.includes('ev') || lower.includes('electric')) && !lower.includes('hev') && !lower.includes('hybrid');
+}
+
+function isBelow700kBudget(value = '') {
+  return String(value || '').toLowerCase().includes('below 700');
+}
+
+function isTwoSeatChoice(value = '') {
+  const lower = String(value || '').toLowerCase();
+  return lower.includes('2') && lower.includes('seat');
+}
+
+function recommendationFixSuggestions(errorMessage = '', answers = {}) {
+  const message = String(errorMessage || '').toLowerCase();
+  if (!message.includes('hard constraints')) return [];
+
+  const budget = String(answers.budget_choice || answers.budget || '').toLowerCase();
+  const fuel = String(answers.fuelType || answers.fuel_type || answers.fuel || '').toLowerCase();
+  const seats = String(answers.seat_choice || answers.seats || '').toLowerCase();
+
+  const out = [];
+  const wantsEv = isEvChoice(fuel);
+  const below700k = isBelow700kBudget(budget);
+  const twoSeats = isTwoSeatChoice(seats);
+
+  if (wantsEv && below700k) {
+    out.push('Increase budget to at least ฿709,900 for EV models.');
+  }
+  if (wantsEv) {
+    out.push('Or switch fuel preference to Hybrid/Petrol for more options.');
+  }
+  out.push('Try relaxing one filter: budget, seats, or fuel type.');
+
+  return [...new Set(out)].slice(0, 4);
 }
 
 function variantLabelFromKey(v = '') {
@@ -484,13 +565,17 @@ function hydrateSavedCar(item, variantMap, modelMap) {
 }
 
 export default function App() {
-  const [page, setPage] = useState('landing');
-  const [activeNav, setActiveNav] = useState('');
-  const [pageHistory, setPageHistory] = useState(['landing']);
+  const [page, setPage] = useState('home');
+  const [activeNav, setActiveNav] = useState('Home');
+  const [pageHistory, setPageHistory] = useState(['home']);
   const backNavRef = useRef(false);
+  const autoHydrateRecommendationsRef = useRef(false);
   const impressionLogRef = useRef({});
+  const homeSliderRef = useRef(null);
+  const [homeSlideIndex, setHomeSlideIndex] = useState(0);
   const [answers, setAnswers] = useState({});
   const [selectedCar, setSelectedCar] = useState(null);
+  const [detailFromRecommendation, setDetailFromRecommendation] = useState(false);
   const [results, setResults] = useState([]);
   const [recommendError, setRecommendError] = useState('');
   const [showMoreReasons, setShowMoreReasons] = useState(false);
@@ -530,12 +615,45 @@ export default function App() {
     : isGuest
       ? NAV_ITEMS.filter((item) => !['Recommended Cars', 'Compare', 'Saved Results'].includes(item))
       : NAV_ITEMS;
-  const hasQuizAnswers = useMemo(() => {
-    return Object.values(answers || {}).some((v) => {
-      if (Array.isArray(v)) return v.length > 0;
-      return Boolean(String(v || '').trim());
+  const hasCompletedQuiz = useMemo(() => {
+    return quizQuestions.every((q) => {
+      const value = answers?.[q.key];
+      if (q.type === 'multi') return Array.isArray(value) && value.length > 0;
+      return Boolean(String(value || '').trim());
     });
   }, [answers]);
+  const noMatchSuggestions = useMemo(
+    () => recommendationFixSuggestions(recommendError, answers),
+    [recommendError, answers]
+  );
+
+  const isOnboardingOptionDisabled = useCallback(
+    (questionKey, option) => {
+      const selectedBudget = answers.budget || answers.budget_choice || '';
+      const selectedFuel = answers.fuelType || answers.fuel_type || '';
+
+      if (questionKey === 'budget' && isBelow700kBudget(option) && isEvChoice(selectedFuel)) return true;
+      if (questionKey === 'fuelType' && isEvChoice(option) && isBelow700kBudget(selectedBudget)) return true;
+      return false;
+    },
+    [answers]
+  );
+
+  const onboardingConstraintNotes = useMemo(() => {
+    if (!currentQuestion) return [];
+    const selectedBudget = answers.budget || answers.budget_choice || '';
+    const selectedFuel = answers.fuelType || answers.fuel_type || '';
+    const notes = [];
+
+    if (currentQuestion.key === 'budget' && isEvChoice(selectedFuel)) {
+      notes.push("EV starts at around ฿709,900, so 'Below 700,000 THB' is unavailable.");
+    }
+    if (currentQuestion.key === 'fuelType' && isBelow700kBudget(selectedBudget)) {
+      notes.push("At 'Below 700,000 THB', EV currently has no available models.");
+    }
+
+    return notes;
+  }, [currentQuestion, answers]);
 
   useEffect(() => {
     if (page === 'booking' && (isGuest || isAdmin)) {
@@ -578,6 +696,10 @@ export default function App() {
   const [showResetConfirm, setShowResetConfirm] = useState(false);
   const [publicPromotions, setPublicPromotions] = useState([]);
   const [publicBestSellers, setPublicBestSellers] = useState([]);
+  const [publicCarOfMonth, setPublicCarOfMonth] = useState([]);
+  const [carOfMonthScope, setCarOfMonthScope] = useState('monthly');
+  const [carOfMonthPeriod, setCarOfMonthPeriod] = useState('');
+  const [carOfMonthError, setCarOfMonthError] = useState('');
   const [publicAdminModels, setPublicAdminModels] = useState([]);
   const [adminAnalytics, setAdminAnalytics] = useState(null);
   const [adminBookings, setAdminBookings] = useState([]);
@@ -585,6 +707,17 @@ export default function App() {
   const [adminBestSellers, setAdminBestSellers] = useState([]);
   const [adminMessage, setAdminMessage] = useState('');
   const [adminSection, setAdminSection] = useState('overview');
+  const [analyticsRange, setAnalyticsRange] = useState(() => ({
+    start_date: daysAgoInputValue(29),
+    end_date: daysAgoInputValue(0),
+    granularity: 'day',
+    top_n: 5
+  }));
+  const [adminAnalyticsRangeData, setAdminAnalyticsRangeData] = useState(null);
+  const [adminAnalyticsRangeLoading, setAdminAnalyticsRangeLoading] = useState(false);
+  const [adminAnalyticsRangeError, setAdminAnalyticsRangeError] = useState('');
+  const promoImageInputRef = useRef(null);
+  const [promoImageName, setPromoImageName] = useState('');
   const [promoForm, setPromoForm] = useState({
     title: '',
     description: '',
@@ -751,6 +884,35 @@ export default function App() {
     const keys = bestSellerCars.map(impressionKeyForCar).filter(Boolean);
     logImpressions(keys, 'best_sellers');
   }, [page, bestSellerCars, impressionKeyForCar, logImpressions]);
+
+  const carOfMonthCars = useMemo(() => {
+    return (publicCarOfMonth || [])
+      .slice(0, 1)
+      .map((item) =>
+        hydrateSavedCar(
+          {
+            variant_key: item.variant_key || '',
+            model: item.model || '',
+            variant: item.variant || '',
+            year: item.year || '',
+            price: item.price || item.starting_price || '',
+            fuel: item.fuel || '',
+            seats: item.seats || '',
+            bodyType: item.bodyType || item.body_type || '',
+            imagePageUrl: item.imagePageUrl || item.image_url || ''
+          },
+          variantByKey,
+          modelByName
+        )
+      )
+      .filter(Boolean);
+  }, [publicCarOfMonth, variantByKey, modelByName]);
+
+  useEffect(() => {
+    if (page !== 'home') return;
+    const keys = carOfMonthCars.map(impressionKeyForCar).filter(Boolean);
+    logImpressions(keys, 'car_of_month');
+  }, [page, carOfMonthCars, impressionKeyForCar, logImpressions]);
 
   const promoCars = useMemo(() => {
     const a = models.find((m) => m.model.toLowerCase().includes('vs hev')) || models.find((m) => m.model.toLowerCase().includes('mg5'));
@@ -1031,7 +1193,7 @@ export default function App() {
     return { min: Math.min(...prices), max: Math.max(...prices) };
   }, [models]);
 
-  const defaultPriceValue = Math.round((modelPriceBounds.min + modelPriceBounds.max) / 2);
+  const defaultPriceValue = modelPriceBounds.max;
   const modelPriceValue = priceToNumber(modelFilters.maxPrice || defaultPriceValue);
   const priceSpan = Math.max(modelPriceBounds.max - modelPriceBounds.min, 1);
   const pricePercent = Math.min(
@@ -1048,9 +1210,19 @@ export default function App() {
       const haystack = `${modelName} ${variantName}`.trim();
       const priceNum = priceToNumber(m.price || '');
       const modelColors = collectModelColors(m, variantRows);
+      const fuelValue = String(m.fuel || '').toLowerCase();
 
       if (search && !haystack.includes(search)) return false;
-      if (modelFilters.fuel !== 'All' && m.fuel !== modelFilters.fuel) return false;
+      if (modelFilters.fuel !== 'All') {
+        const selectedFuel = String(modelFilters.fuel || '').toLowerCase();
+        if (selectedFuel === 'hybrid') {
+          if (!(fuelValue.includes('hybrid') || fuelValue.includes('plug-in hybrid') || fuelValue.includes('phev'))) {
+            return false;
+          }
+        } else if (m.fuel !== modelFilters.fuel) {
+          return false;
+        }
+      }
       if (modelFilters.seats !== 'All' && String(m.seats || '').replace('.0', '') !== modelFilters.seats) return false;
       if (modelFilters.bodyType !== 'All' && m.bodyType !== modelFilters.bodyType) return false;
       if (maxPrice && !Number.isNaN(priceNum) && priceNum > maxPrice) return false;
@@ -1086,6 +1258,24 @@ export default function App() {
       .catch(() => {});
   };
 
+  const refreshPublicCarOfMonth = () => {
+    return fetch(`${API_BASE}/public/car-of-the-month`)
+      .then((r) => {
+        if (!r.ok) throw new Error(`Request failed (${r.status})`);
+        return r.json();
+      })
+      .then((d) => {
+        setPublicCarOfMonth(d.cars || []);
+        setCarOfMonthScope(d.scope || 'monthly');
+        setCarOfMonthPeriod(d.period || '');
+        setCarOfMonthError('');
+      })
+      .catch((err) => {
+        setPublicCarOfMonth([]);
+        setCarOfMonthError(err?.message || 'Unable to load car of the month.');
+      });
+  };
+
   const refreshAdminPromotions = () => {
     if (!token) return;
     fetch(`${API_BASE}/admin/promotions`, {
@@ -1106,6 +1296,28 @@ export default function App() {
       .catch(() => {});
   };
 
+  const refreshAdminAnalyticsRange = useCallback(() => {
+    if (!token) return;
+    const params = new URLSearchParams();
+    if (analyticsRange.start_date) params.set('start_date', analyticsRange.start_date);
+    if (analyticsRange.end_date) params.set('end_date', analyticsRange.end_date);
+    if (analyticsRange.granularity) params.set('granularity', analyticsRange.granularity);
+    if (analyticsRange.top_n) params.set('top_n', String(analyticsRange.top_n));
+
+    setAdminAnalyticsRangeLoading(true);
+    setAdminAnalyticsRangeError('');
+    fetch(`${API_BASE}/admin/analytics?${params.toString()}`, {
+      headers: { Authorization: `Bearer ${token}` }
+    })
+      .then((r) => {
+        if (!r.ok) throw new Error(`Request failed (${r.status})`);
+        return r.json();
+      })
+      .then((d) => setAdminAnalyticsRangeData(d))
+      .catch((err) => setAdminAnalyticsRangeError(err?.message || 'Unable to load range analytics.'))
+      .finally(() => setAdminAnalyticsRangeLoading(false));
+  }, [token, analyticsRange]);
+
   const resetModelFilters = () => {
     setModelFilters({
       search: '',
@@ -1121,6 +1333,7 @@ export default function App() {
   useEffect(() => {
     refreshPublicPromotions();
     refreshPublicBestSellers();
+    refreshPublicCarOfMonth();
 
     fetch(`${API_BASE}/public/admin-models`)
       .then((r) => r.json())
@@ -1141,6 +1354,7 @@ export default function App() {
         setCurrentUser(data.user);
         setAnswers(data.profile?.quiz_answers || {});
         setSavedCars((data.saved_models || []).map((x) => hydrateSavedCar(x, variantByKey, modelByName)));
+        refreshPublicCarOfMonth();
       })
       .catch(() => {
         localStorage.removeItem('mgnition_token');
@@ -1149,6 +1363,11 @@ export default function App() {
         setSavedCars([]);
       });
   }, [token, variantByKey, modelByName]);
+
+  useEffect(() => {
+    if (page !== 'home') return;
+    refreshPublicCarOfMonth();
+  }, [page]);
 
   useEffect(() => {
     if (page !== 'admin' || !token || !currentUser?.is_admin) return;
@@ -1169,6 +1388,11 @@ export default function App() {
     refreshAdminPromotions();
     refreshAdminBestSellers();
   }, [page, token, currentUser]);
+
+  useEffect(() => {
+    if (page !== 'admin' || adminSection !== 'analytics' || !token || !currentUser?.is_admin) return;
+    refreshAdminAnalyticsRange();
+  }, [page, adminSection, token, currentUser, refreshAdminAnalyticsRange]);
 
   useEffect(() => {
     if (page === 'onboarding') setOnboardingStep(0);
@@ -1205,6 +1429,30 @@ export default function App() {
       return next;
     });
   };
+
+  const scrollToHomeSlide = useCallback((index) => {
+    const slider = homeSliderRef.current;
+    if (!slider) return;
+    const clampedIndex = Math.max(0, Math.min(index, 1));
+    slider.scrollTo({ left: clampedIndex * slider.clientWidth, behavior: 'smooth' });
+  }, []);
+
+  const scrollToHomeContent = useCallback(() => {
+    scrollToHomeSlide(1);
+  }, [scrollToHomeSlide]);
+
+  const handleHomeSliderScroll = useCallback((event) => {
+    const slider = event.currentTarget;
+    const width = slider.clientWidth || 1;
+    const nextIndex = Math.round(slider.scrollLeft / width);
+    setHomeSlideIndex((prev) => (prev === nextIndex ? prev : nextIndex));
+  }, []);
+
+  useEffect(() => {
+    if (page !== 'home') return;
+    setHomeSlideIndex(0);
+    requestAnimationFrame(() => scrollToHomeSlide(0));
+  }, [page, scrollToHomeSlide]);
 
   const onNav = (item) => {
     setActiveNav(item);
@@ -1264,7 +1512,8 @@ export default function App() {
     return out.slice(0, minCount);
   };
 
-  const onGetResults = async (targetPage = 'results') => {
+  const onGetResults = async (targetPage = 'results', options = {}) => {
+    const { silent = false, persistProfile = true } = options;
     setLoading(true);
     setRecommendError('');
     try {
@@ -1284,7 +1533,7 @@ export default function App() {
               .filter(Boolean),
       };
 
-      if (token) {
+      if (token && persistProfile) {
         await fetch(`${API_BASE}/profile`, {
           method: 'PUT',
           headers: {
@@ -1326,10 +1575,27 @@ export default function App() {
       setRecommendError(err?.message || 'Recommendation engine unavailable.');
     } finally {
       setLoading(false);
-      setActiveNav(targetPage === 'home' ? 'Home' : 'Recommended Cars');
-      setPage(targetPage);
+      if (!silent) {
+        setActiveNav(targetPage === 'home' ? 'Home' : 'Recommended Cars');
+        setPage(targetPage);
+      }
     }
   };
+
+  useEffect(() => {
+    autoHydrateRecommendationsRef.current = false;
+  }, [token]);
+
+  useEffect(() => {
+    if (!token || isAdmin || !hasCompletedQuiz) return;
+    if (results.length > 0) {
+      autoHydrateRecommendationsRef.current = true;
+      return;
+    }
+    if (loading || autoHydrateRecommendationsRef.current) return;
+    autoHydrateRecommendationsRef.current = true;
+    onGetResults('home', { silent: true, persistProfile: false });
+  }, [token, isAdmin, hasCompletedQuiz, results.length, loading]);
 
   const handleAddBestSeller = async (e) => {
     e.preventDefault();
@@ -1443,7 +1709,7 @@ export default function App() {
       setOnboardingStep((s) => s + 1);
       return;
     }
-    await onGetResults('home');
+    await onGetResults('results');
   };
 
   const handleSignup = async (e) => {
@@ -1565,8 +1831,10 @@ export default function App() {
     setCurrentUser(null);
     setSavedCars([]);
     setAnswers({});
-    setPage('landing');
-    setActiveNav('');
+    setPage('home');
+    setActiveNav('Home');
+    setPageHistory(['home']);
+    setHomeSlideIndex(0);
   };
 
   const handleAddPromotion = async (e) => {
@@ -1603,8 +1871,50 @@ export default function App() {
       start_date: '',
       end_date: ''
     });
+    setPromoImageName('');
+    if (promoImageInputRef.current) promoImageInputRef.current.value = '';
     refreshPublicPromotions();
     refreshAdminPromotions();
+  };
+
+  const handlePromotionImageUpload = (event) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+
+    if (!String(file.type || '').startsWith('image/')) {
+      setAdminMessage('Please select an image file (PNG, JPG, WEBP).');
+      event.target.value = '';
+      return;
+    }
+
+    const maxBytes = 3 * 1024 * 1024;
+    if (file.size > maxBytes) {
+      setAdminMessage('Image is too large. Please use a file under 3 MB.');
+      event.target.value = '';
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      const base64 = typeof reader.result === 'string' ? reader.result : '';
+      if (!base64) {
+        setAdminMessage('Could not read image file.');
+        return;
+      }
+      setPromoForm((prev) => ({ ...prev, image_url: base64 }));
+      setPromoImageName(file.name);
+      setAdminMessage(`Image selected: ${file.name}`);
+    };
+    reader.onerror = () => {
+      setAdminMessage('Failed to read image file.');
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const clearPromotionImage = () => {
+    setPromoForm((prev) => ({ ...prev, image_url: '' }));
+    setPromoImageName('');
+    if (promoImageInputRef.current) promoImageInputRef.current.value = '';
   };
 
   const handleDeletePromotion = async (promoId) => {
@@ -1696,6 +2006,7 @@ export default function App() {
     const data = await res.json();
     if (res.ok) {
       setSavedCars((data.saved_models || []).map((x) => hydrateSavedCar(x, variantByKey, modelByName)));
+      refreshPublicCarOfMonth();
       if (!options.silent) {
         setActiveNav('Saved Results');
         setPage('saved');
@@ -1712,7 +2023,9 @@ export default function App() {
     await handleSaveModel(car, { silent: true });
   };
 
-  const handleViewDetails = async (car) => {
+  const handleViewDetails = async (car, options = {}) => {
+    const fromRecommendation = options?.source === 'recommended';
+    setDetailFromRecommendation(fromRecommendation);
     const fallback =
       resultReasonMap.get(car?.variant_key || '') ||
       resultReasonMap.get(String(car?.model || '').toLowerCase()) ||
@@ -1752,7 +2065,10 @@ export default function App() {
       headers: { Authorization: `Bearer ${token}` }
     });
     const data = await res.json();
-    if (res.ok) setSavedCars((data.saved_models || []).map((x) => hydrateSavedCar(x, variantByKey, modelByName)));
+    if (res.ok) {
+      setSavedCars((data.saved_models || []).map((x) => hydrateSavedCar(x, variantByKey, modelByName)));
+      refreshPublicCarOfMonth();
+    }
   };
 
   const handleAddToCompare = (car) => {
@@ -1847,7 +2163,16 @@ export default function App() {
     }
   };
 
-  const homeRecommendations = (results.length ? results : getFilteredLocalResults()).slice(0, 3);
+  const homeRecommendations = results.slice(0, 3);
+  const recommendationTitle = useMemo(() => buildRecommendationTitle(results), [results]);
+  const carOfMonthPeriodLabel = useMemo(() => {
+    if (!carOfMonthPeriod) return 'this month';
+    const [y, m] = String(carOfMonthPeriod).split('-');
+    const idx = Number(m) - 1;
+    const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+    if (idx >= 0 && idx < months.length && y) return `${months[idx]} ${y}`;
+    return carOfMonthPeriod;
+  }, [carOfMonthPeriod]);
   const landingStats = [
     { label: 'Models', value: modelsData.length },
     { label: 'Variants', value: modelVariantsData.length },
@@ -1859,22 +2184,145 @@ export default function App() {
     bookings: adminBookings.length,
     promos: publicPromotions.length
   };
-  const conversionSegments = adminAnalytics?.conversion_by_quiz_segment || [];
-  const topSavedVariants = adminAnalytics?.top_saved_variants || [];
-  const impressionsTrend = adminAnalytics?.impressions_saves_trend || [];
-  const maxSavedCount = Math.max(1, ...topSavedVariants.map((r) => Number(r.cnt || 0)));
-  const maxConversionRate = Math.max(1, ...conversionSegments.map((r) => Number(r.conversion_rate || 0)));
-  const trendMax = Math.max(
-    1,
-    ...impressionsTrend.map((d) => Math.max(Number(d.impressions || 0), Number(d.saves || 0)))
+  const activeAnalyticsData = adminSection === 'analytics' && adminAnalyticsRangeData ? adminAnalyticsRangeData : adminAnalytics;
+  const topBookedVariants = activeAnalyticsData?.top_booked_variants || [];
+  const impressionsTrend = activeAnalyticsData?.impressions_saves_trend || [];
+  const savedTimeseriesPayload = activeAnalyticsData?.saved_variants_timeseries;
+  const bookedTimeseriesPayload = activeAnalyticsData?.booked_cars_timeseries;
+  const hasSavedTimeseries = Boolean(
+    savedTimeseriesPayload &&
+      Array.isArray(savedTimeseriesPayload.buckets) &&
+      Array.isArray(savedTimeseriesPayload.series)
   );
+  const hasBookedTimeseries = Boolean(
+    bookedTimeseriesPayload &&
+      Array.isArray(bookedTimeseriesPayload.buckets) &&
+      Array.isArray(bookedTimeseriesPayload.series)
+  );
+  const savedVariantTimeBuckets = hasSavedTimeseries ? savedTimeseriesPayload.buckets : [];
+  const savedVariantTimeSeries = hasSavedTimeseries ? savedTimeseriesPayload.series : [];
+  const bookedVariantTimeBuckets = hasBookedTimeseries ? bookedTimeseriesPayload.buckets : [];
+  const bookedVariantTimeSeries = hasBookedTimeseries ? bookedTimeseriesPayload.series : [];
+  const topSavedVariantsAligned = useMemo(() => {
+    if (!hasSavedTimeseries) return [];
+    return savedVariantTimeSeries
+      .map((row) => ({
+        variant_key: row.variant_key,
+        cnt: (Array.isArray(row.counts) ? row.counts : []).reduce((sum, x) => sum + Number(x || 0), 0)
+      }))
+      .sort((a, b) => Number(b.cnt || 0) - Number(a.cnt || 0));
+  }, [hasSavedTimeseries, savedVariantTimeSeries]);
+  const topBookedVariantsAligned = useMemo(() => {
+    if (hasBookedTimeseries) {
+      return bookedVariantTimeSeries
+        .map((row) => ({
+          variant_key: row.variant_key,
+          cnt: (Array.isArray(row.counts) ? row.counts : []).reduce((sum, x) => sum + Number(x || 0), 0)
+        }))
+        .sort((a, b) => Number(b.cnt || 0) - Number(a.cnt || 0));
+    }
+    return topBookedVariants;
+  }, [hasBookedTimeseries, bookedVariantTimeSeries, topBookedVariants]);
+  const maxSavedCount = Math.max(1, ...topSavedVariantsAligned.map((r) => Number(r.cnt || 0)));
+  const maxBookedCount = Math.max(1, ...topBookedVariantsAligned.map((r) => Number(r.cnt || 0)));
   const trendLabel = (d) => (d ? String(d).slice(5) : '');
+  const bookingCountsByDate = useMemo(() => {
+    const out = {};
+    (adminBookings || []).forEach((b) => {
+      const raw = String(b?.created_at || '');
+      const d = raw.slice(0, 10);
+      if (!d || d.length !== 10) return;
+      out[d] = (out[d] || 0) + 1;
+    });
+    return out;
+  }, [adminBookings]);
+  const funnelTrend = useMemo(() => {
+    const map = new Map();
+    (impressionsTrend || []).forEach((row) => {
+      const d = String(row?.date || '').slice(0, 10);
+      if (!d) return;
+      map.set(d, {
+        date: d,
+        impressions: Number(row?.impressions || 0),
+        saves: Number(row?.saves || 0),
+        bookings: 0
+      });
+    });
+    Object.entries(bookingCountsByDate).forEach(([d, cnt]) => {
+      if (!map.has(d)) {
+        map.set(d, { date: d, impressions: 0, saves: 0, bookings: Number(cnt || 0) });
+      } else {
+        map.get(d).bookings = Number(cnt || 0);
+      }
+    });
+    const rows = [...map.values()].sort((a, b) => String(a.date).localeCompare(String(b.date)));
+    const sliced = rows.length > 14 ? rows.slice(-14) : rows;
+    return sliced.map((r) => ({
+      ...r,
+      save_rate: r.impressions > 0 ? (r.saves / r.impressions) * 100 : 0,
+      booking_rate: r.impressions > 0 ? (r.bookings / r.impressions) * 100 : 0
+    }));
+  }, [impressionsTrend, bookingCountsByDate]);
   const chartWidth = 600;
-  const chartHeight = 180;
-  const chartPad = 18;
-  const chartInnerW = chartWidth - chartPad * 2;
-  const chartInnerH = chartHeight - chartPad * 2;
-  const trendStep = impressionsTrend.length > 1 ? chartInnerW / (impressionsTrend.length - 1) : 0;
+  const chartHeight = 200;
+  const funnelPadLeft = 34;
+  const funnelPadRight = 10;
+  const funnelPadTop = 10;
+  const funnelPadBottom = 22;
+  const funnelInnerW = chartWidth - funnelPadLeft - funnelPadRight;
+  const funnelInnerH = chartHeight - funnelPadTop - funnelPadBottom;
+  const funnelSeries = [
+    { key: 'impressions', label: 'Impressions', color: '#4a4a4a' },
+    { key: 'saves', label: 'Saves', color: '#d71920' },
+    { key: 'bookings', label: 'Bookings', color: '#1d4ed8' }
+  ];
+  const funnelBucketCount = funnelTrend.length;
+  const funnelGroupWidth = funnelBucketCount ? funnelInnerW / funnelBucketCount : 0;
+  const funnelBarGap = 2;
+  const funnelBarWidth =
+    funnelBucketCount && funnelSeries.length
+      ? Math.max(4, (funnelGroupWidth - funnelBarGap * (funnelSeries.length + 1)) / funnelSeries.length)
+      : 0;
+  const funnelMaxCount = Math.max(
+    1,
+    ...funnelTrend.map((r) => Math.max(Number(r.impressions || 0), Number(r.saves || 0), Number(r.bookings || 0)))
+  );
+  const funnelTickMax = Math.ceil(funnelMaxCount);
+  const funnelTickMid = Math.max(1, Math.ceil(funnelTickMax / 2));
+  const funnelYAxisTicks = useMemo(
+    () => [...new Set([0, funnelTickMid, funnelTickMax])].sort((a, b) => a - b),
+    [funnelTickMid, funnelTickMax]
+  );
+  const funnelY = (value) => funnelPadTop + funnelInnerH - (Number(value || 0) / Math.max(1, funnelMaxCount)) * funnelInnerH;
+  const funnelXTicks = useMemo(() => {
+    if (!funnelBucketCount) return [];
+    const mid = Math.floor((funnelBucketCount - 1) / 2);
+    return [...new Set([0, mid, funnelBucketCount - 1])];
+  }, [funnelBucketCount]);
+  const avgSaveRate = funnelTrend.length
+    ? (funnelTrend.reduce((sum, r) => sum + Number(r.save_rate || 0), 0) / funnelTrend.length)
+    : 0;
+  const avgBookingRate = funnelTrend.length
+    ? (funnelTrend.reduce((sum, r) => sum + Number(r.booking_rate || 0), 0) / funnelTrend.length)
+    : 0;
+  const variantBucketCount = savedVariantTimeBuckets.length;
+  const variantSeriesCount = savedVariantTimeSeries.length;
+  const variantPadLeft = 34;
+  const variantPadRight = 10;
+  const variantPadTop = 10;
+  const variantPadBottom = 22;
+  const variantInnerW = chartWidth - variantPadLeft - variantPadRight;
+  const variantInnerH = chartHeight - variantPadTop - variantPadBottom;
+  const variantGroupWidth = variantBucketCount ? variantInnerW / variantBucketCount : 0;
+  const variantBarGap = 2;
+  const variantBarWidth =
+    variantBucketCount && variantSeriesCount
+      ? Math.max(4, (variantGroupWidth - variantBarGap * (variantSeriesCount + 1)) / variantSeriesCount)
+      : 0;
+  const variantTrendMax = Math.max(
+    1,
+    ...savedVariantTimeSeries.flatMap((row) => (Array.isArray(row?.counts) ? row.counts : [])).map((x) => Number(x || 0))
+  );
   const trendLine = (field) =>
     impressionsTrend
       .map((d, idx) => {
@@ -1884,9 +2332,49 @@ export default function App() {
         return `${x},${y}`;
       })
       .join(' ');
-  const trendStart = impressionsTrend[0]?.date;
-  const trendMid = impressionsTrend[Math.floor(impressionsTrend.length / 2)]?.date;
-  const trendEnd = impressionsTrend[impressionsTrend.length - 1]?.date;
+  const variantTickMax = Math.ceil(variantTrendMax);
+  const variantTickMid = Math.max(1, Math.ceil(variantTickMax / 2));
+  const variantYAxisTicks = useMemo(
+    () => [...new Set([0, variantTickMid, variantTickMax])].sort((a, b) => a - b),
+    [variantTickMid, variantTickMax]
+  );
+  const variantY = (value) => variantPadTop + variantInnerH - (Number(value || 0) / Math.max(1, variantTrendMax)) * variantInnerH;
+  const variantXTicks = useMemo(() => {
+    if (!variantBucketCount) return [];
+    const mid = Math.floor((variantBucketCount - 1) / 2);
+    return [...new Set([0, mid, variantBucketCount - 1])];
+  }, [variantBucketCount]);
+  const variantLineColors = ['#d71920', '#111', '#2f6adf', '#2d8a4f', '#d97706', '#7c3aed', '#0f766e', '#9f1239', '#a16207', '#4b5563'];
+  const bookedBucketCount = bookedVariantTimeBuckets.length;
+  const bookedSeriesCount = bookedVariantTimeSeries.length;
+  const bookedPadLeft = 34;
+  const bookedPadRight = 10;
+  const bookedPadTop = 10;
+  const bookedPadBottom = 22;
+  const bookedInnerW = chartWidth - bookedPadLeft - bookedPadRight;
+  const bookedInnerH = chartHeight - bookedPadTop - bookedPadBottom;
+  const bookedGroupWidth = bookedBucketCount ? bookedInnerW / bookedBucketCount : 0;
+  const bookedBarGap = 2;
+  const bookedBarWidth =
+    bookedBucketCount && bookedSeriesCount
+      ? Math.max(4, (bookedGroupWidth - bookedBarGap * (bookedSeriesCount + 1)) / bookedSeriesCount)
+      : 0;
+  const bookedTrendMax = Math.max(
+    1,
+    ...bookedVariantTimeSeries.flatMap((row) => (Array.isArray(row?.counts) ? row.counts : [])).map((x) => Number(x || 0))
+  );
+  const bookedTickMax = Math.ceil(bookedTrendMax);
+  const bookedTickMid = Math.max(1, Math.ceil(bookedTickMax / 2));
+  const bookedYAxisTicks = useMemo(
+    () => [...new Set([0, bookedTickMid, bookedTickMax])].sort((a, b) => a - b),
+    [bookedTickMid, bookedTickMax]
+  );
+  const bookedY = (value) => bookedPadTop + bookedInnerH - (Number(value || 0) / Math.max(1, bookedTrendMax)) * bookedInnerH;
+  const bookedXTicks = useMemo(() => {
+    if (!bookedBucketCount) return [];
+    const mid = Math.floor((bookedBucketCount - 1) / 2);
+    return [...new Set([0, mid, bookedBucketCount - 1])];
+  }, [bookedBucketCount]);
   const adminNavItems = [
     { key: 'overview', label: 'Overview' },
     { key: 'analytics', label: 'Analytics' },
@@ -1908,73 +2396,161 @@ export default function App() {
           onLogout={handleLogout}
         />
       )}
-      {page === 'landing' && (
-        <>
-          <section className="hero" style={{ backgroundImage: `url(${HERO_IMG})` }}>
-            <div className="hero-overlay">
-              <p className="hero-eyebrow">MG Thailand • Elevated Driving Experience</p>
-              <h1>YOUR IDEAL MG, JUST A CLICK AWAY</h1>
-              <p className="hero-subtitle">
-                Discover tailored recommendations, premium promotions, and trusted showrooms with a sleek,
-                data-driven experience inspired by the best in automotive luxury.
-              </p>
-              <div className="hero-actions">
-                <button
-                  className="btn black hero-cta"
-                  onClick={() => {
-                    setActiveNav('Home');
-                    setPage('home');
-                  }}
-                  type="button"
-                >
-                  Get Started
-                </button>
-                <button
-                  className="btn ghost hero-secondary"
-                  onClick={() => {
-                    setActiveNav('Our Models');
-                    setPage('models');
-                  }}
-                  type="button"
-                >
-                  Explore Models
-                </button>
-              </div>
-              <div className="hero-stats">
-                {landingStats.map((stat) => (
-                  <div key={stat.label} className="hero-stat">
-                    <strong>{stat.value}</strong>
-                    <span>{stat.label}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-            <div className="hero-sheen" />
-          </section>
-        </>
-      )}
-
       {page === 'home' && (
-        <>
-          <section className="page-section" id="home-content">
-            {!isGuest && hasQuizAnswers && (
-              <>
-                <div className="home-section-head">
-                  <h1>Recommended Cars</h1>
-                  <h2>Best Matches Based On Your Preferences</h2>
-                  {token && hasQuizAnswers && (
-                    <button className="btn light" type="button" onClick={() => setPage('onboarding')}>
-                      Update Preferences
-                    </button>
-                  )}
-                  {!token && (
-                    <button className="btn light" type="button" onClick={() => { setAuthMode('signup'); setPage('auth'); }}>
-                      Sign up to personalize recommendations
-                    </button>
-                  )}
+        <div className="home-slider-shell">
+          <div className="home-slider-track" ref={homeSliderRef} onScroll={handleHomeSliderScroll}>
+            <section className="hero home-slide hero-slide" style={{ backgroundImage: `url(${HERO_IMG})` }}>
+              <div className="hero-overlay">
+                <p className="hero-eyebrow">MG Thailand • Elevated Driving Experience</p>
+                <h1>YOUR IDEAL MG, JUST A CLICK AWAY</h1>
+                <p className="hero-subtitle">
+                  Discover tailored recommendations, premium promotions, and trusted showrooms with a sleek,
+                  data-driven experience inspired by the best in automotive luxury.
+                </p>
+                <div className="hero-actions">
+                  <button
+                    className="btn black hero-cta"
+                    onClick={scrollToHomeContent}
+                    type="button"
+                  >
+                    Get Started
+                  </button>
+                  <button
+                    className="btn ghost hero-secondary"
+                    onClick={() => {
+                      setActiveNav('Our Models');
+                      setPage('models');
+                    }}
+                    type="button"
+                  >
+                    Explore Models
+                  </button>
                 </div>
-                <div className="cards three">
-                  {(homeRecommendations.length ? homeRecommendations : bestSellerCars).map((car) => (
+                <div className="hero-stats">
+                  {landingStats.map((stat) => (
+                    <div key={stat.label} className="hero-stat">
+                      <strong>{stat.value}</strong>
+                      <span>{stat.label}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+              <div className="hero-sheen" />
+            </section>
+
+            <section className="page-section home-content-section home-slide home-content-slide" id="home-content">
+              <div className="right-content">
+                <h2>
+                  Pro<span>motion</span>
+                </h2>
+                {publicPromotions.length ? (
+                  <div className="home-promo-row">
+                    {publicPromotions.map((promo) => (
+                      <article key={promo.id} className="home-promo-card">
+                        <img src={resolvePromotionImage(promo)} alt={promo.title} />
+                        <div className="home-promo-copy">
+                          <h3>{promo.price_text || promo.title}</h3>
+                          <p className="home-promo-desc">{promo.description || 'Limited-time offer from MGNITION'}</p>
+                          <p className="home-promo-badge">{promo.badge_text || 'Limited Promotion'}</p>
+                          {(promo.start_date || promo.end_date) && (
+                            <p className="home-promo-date">
+                              {promo.start_date || 'Now'} - {promo.end_date || 'Until stocks last'}
+                            </p>
+                          )}
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="muted-text">No active promotions right now.</p>
+                )}
+              </div>
+
+              <div className="right-content car-of-month-block">
+                <h2>
+                  Car Of <span>The Month</span>
+                </h2>
+                <p className="muted-text">
+                  {carOfMonthScope === 'monthly'
+                    ? `Most saved by users in ${carOfMonthPeriodLabel}.`
+                    : `No saves in ${carOfMonthPeriodLabel} yet. Showing all-time most saved cars.`}
+                </p>
+                {!!carOfMonthError && <p className="auth-error">Car of the month unavailable: {carOfMonthError}</p>}
+                {carOfMonthCars.length ? (
+                  <div className="cards best-seller-row">
+                    {carOfMonthCars.map((car) => (
+                      <CarCard
+                        key={`car-of-month-${savedCarKey(car)}`}
+                        car={car}
+                        onView={handleViewDetails}
+                        onCompare={isGuest ? null : handleAddToCompare}
+                        onSave={isGuest ? null : handleToggleSave}
+                        isSaved={savedKeySet.has(car.variant_key) || savedKeySet.has(String(car.model || '').toLowerCase())}
+                      />
+                    ))}
+                  </div>
+                ) : (
+                  <p className="muted-text">No user saves yet.</p>
+                )}
+              </div>
+
+              {!isGuest && hasCompletedQuiz && (
+                <>
+                  <div className="home-section-head">
+                    <div className="recommend-head-top">
+                      <div className="recommend-head-copy">
+                        <h1 className="recommend-title">{recommendationTitle}</h1>
+                      </div>
+                    </div>
+                    {recommendError && <p className="auth-error">{recommendError}</p>}
+                    {!!noMatchSuggestions.length && (
+                      <ul className="constraint-help-list">
+                        {noMatchSuggestions.map((hint) => (
+                          <li key={`home-hint-${hint}`}>{hint}</li>
+                        ))}
+                      </ul>
+                    )}
+                    {!token && (
+                      <button className="btn light" type="button" onClick={() => { setAuthMode('signup'); setPage('auth'); }}>
+                        Sign up to personalize recommendations
+                      </button>
+                    )}
+                  </div>
+                  <div className="cards three">
+                    {homeRecommendations.map((car) => (
+                      <CarCard
+                        key={savedCarKey(car)}
+                        car={car}
+                        onView={(value) => handleViewDetails(value, { source: 'recommended' })}
+                        onCompare={isGuest ? null : handleAddToCompare}
+                        onSave={isGuest ? null : handleToggleSave}
+                        isSaved={savedKeySet.has(car.variant_key) || savedKeySet.has(String(car.model || '').toLowerCase())}
+                      />
+                    ))}
+                  </div>
+                  {!recommendError && !homeRecommendations.length && (
+                    <p className="muted-text">No recommendations yet. Complete or update the quiz to generate results.</p>
+                  )}
+                </>
+              )}
+              {!isGuest && !isAdmin && !hasCompletedQuiz && (
+                <div className="quiz-banner">
+                  <div>
+                    <h3>Personalized Recommendations</h3>
+                    <p>Take the quiz to unlock your best matches.</p>
+                  </div>
+                  <button className="btn light" type="button" onClick={() => setPage('onboarding')}>
+                    Start Quiz
+                  </button>
+                </div>
+              )}
+
+              <div className="right-content best-sellers-block">
+                <h2>
+                  Best <span>sellers</span>
+                </h2>
+                <div className="cards best-seller-row">
+                  {bestSellerCars.map((car) => (
                     <CarCard
                       key={savedCarKey(car)}
                       car={car}
@@ -1985,64 +2561,22 @@ export default function App() {
                     />
                   ))}
                 </div>
-              </>
-            )}
-            {!isGuest && !isAdmin && !hasQuizAnswers && (
-              <div className="quiz-banner">
-                <div>
-                  <h3>Personalized Recommendations</h3>
-                  <p>Take the quiz to unlock your best matches.</p>
-                </div>
-                <button className="btn light" type="button" onClick={() => setPage('onboarding')}>
-                  Start Quiz
-                </button>
               </div>
-            )}
+            </section>
+          </div>
 
-            <div className="right-content best-sellers-block">
-              <h2>
-                Best <span>sellers</span>
-              </h2>
-              <div className="cards best-seller-row">
-                {bestSellerCars.map((car) => (
-                  <CarCard
-                    key={savedCarKey(car)}
-                    car={car}
-                    onView={handleViewDetails}
-                    onCompare={isGuest ? null : handleAddToCompare}
-                    onSave={isGuest ? null : handleToggleSave}
-                    isSaved={savedKeySet.has(car.variant_key) || savedKeySet.has(String(car.model || '').toLowerCase())}
-                  />
-                ))}
-              </div>
-            </div>
-
-            <div className="right-content">
-              <h2>
-                Pro<span>motion</span>
-              </h2>
-              {publicPromotions.length ? (
-                publicPromotions.map((promo) => (
-                  <div key={promo.id} className="promo-card">
-                    <img src={resolvePromotionImage(promo)} alt={promo.title} />
-                    <div>
-                      <h3>{promo.price_text || promo.title}</h3>
-                      <p>{promo.description || 'Limited-time offer from MGNITION'}</p>
-                      <p>{promo.badge_text || 'Limited Promotion'}</p>
-                      {(promo.start_date || promo.end_date) && (
-                        <p>
-                          {promo.start_date || 'Now'} - {promo.end_date || 'Until stocks last'}
-                        </p>
-                      )}
-                    </div>
-                  </div>
-                ))
-              ) : (
-                <p className="muted-text">No active promotions right now.</p>
-              )}
-            </div>
-          </section>
-        </>
+          <div className={homeSlideIndex === 1 ? 'home-slider-dots hidden' : 'home-slider-dots'} aria-label="Home sections">
+            {[0, 1].map((idx) => (
+              <button
+                key={`home-dot-${idx}`}
+                type="button"
+                aria-label={idx === 0 ? 'Hero section' : 'Recommendations section'}
+                className={homeSlideIndex === idx ? 'slider-dot active' : 'slider-dot'}
+                onClick={() => scrollToHomeSlide(idx)}
+              />
+            ))}
+          </div>
+        </div>
       )}
 
       {page === 'onboarding' && (
@@ -2087,6 +2621,7 @@ export default function App() {
                 {(currentQuestion.type === 'single' || currentQuestion.type === 'multi') && (
                   <div className="quiz-options-grid">
                     {currentQuestion.options.map((option) => {
+                      const disabled = isOnboardingOptionDisabled(currentQuestion.key, option);
                       const selected =
                         currentQuestion.type === 'multi'
                           ? (Array.isArray(answers[currentQuestion.key]) && answers[currentQuestion.key].includes(option))
@@ -2095,8 +2630,14 @@ export default function App() {
                         <button
                           key={option}
                           type="button"
-                          className={selected ? 'quiz-option selected' : 'quiz-option'}
+                          className={
+                            selected ? `quiz-option selected${disabled ? ' disabled' : ''}` : `quiz-option${disabled ? ' disabled' : ''}`
+                          }
+                          disabled={disabled}
                           onClick={() =>
+                            disabled
+                              ? null
+                              :
                             currentQuestion.type === 'multi'
                               ? toggleMultiAnswer(currentQuestion.key, option)
                               : setSingleAnswer(currentQuestion.key, option)
@@ -2108,6 +2649,13 @@ export default function App() {
                       );
                     })}
                   </div>
+                )}
+                {!!onboardingConstraintNotes.length && (
+                  <ul className="constraint-help-list onboarding-help">
+                    {onboardingConstraintNotes.map((hint) => (
+                      <li key={`quiz-hint-${hint}`}>{hint}</li>
+                    ))}
+                  </ul>
                 )}
               </div>
             )}
@@ -2127,10 +2675,11 @@ export default function App() {
 
       {page === 'results' && (
         <section className="page-section">
-          <h1>Recommended Cars</h1>
-          <h2>Best Matches Based On Your Preferences</h2>
-          {hasQuizAnswers ? (
-            <>
+          <div className="recommend-head-top">
+            <div className="recommend-head-copy">
+              <h1 className="recommend-title">{recommendationTitle}</h1>
+            </div>
+            {hasCompletedQuiz && (
               <button
                 className="btn light"
                 type="button"
@@ -2141,19 +2690,33 @@ export default function App() {
               >
                 Update Preferences
               </button>
+            )}
+          </div>
+          {hasCompletedQuiz ? (
+            <>
               {recommendError && <p className="auth-error">{recommendError}</p>}
+              {!!noMatchSuggestions.length && (
+                <ul className="constraint-help-list">
+                  {noMatchSuggestions.map((hint) => (
+                    <li key={`results-hint-${hint}`}>{hint}</li>
+                  ))}
+                </ul>
+              )}
               <div className="cards three">
-                {(recommendError ? [] : (results.length ? results : bestSellerCars)).slice(0, 3).map((car) => (
+                {(recommendError ? [] : results).slice(0, 3).map((car) => (
                   <CarCard
                     key={savedCarKey(car)}
                     car={car}
-                    onView={handleViewDetails}
+                    onView={(value) => handleViewDetails(value, { source: 'recommended' })}
                     onCompare={isGuest ? null : handleAddToCompare}
                     onSave={isGuest ? null : handleToggleSave}
                     isSaved={savedKeySet.has(car.variant_key) || savedKeySet.has(String(car.model || '').toLowerCase())}
                   />
                 ))}
               </div>
+              {!recommendError && !results.length && (
+                <p className="muted-text">No recommendations yet. Complete or update the quiz to generate results.</p>
+              )}
             </>
           ) : (
             <div className="auth-box" style={{ maxWidth: 520 }}>
@@ -2366,10 +2929,9 @@ export default function App() {
                 }}
               >
                 <img src={modelImage(car)} alt={car.model} />
-                <div>
+                <div className="model-list-content">
                   <strong>{car.model}</strong>
-                  <span>Starting price {car.price}</span>
-                  {car.variant && <span>Variant: {car.variant}</span>}
+                  <span>{modelPriceLabel(car.price)}</span>
                 </div>
               </button>
             ))}
@@ -2394,7 +2956,7 @@ export default function App() {
             <p><b>Available Variants:</b> {selectedModelVariants.length || 'N/A'}</p>
           </div>
 
-          {(() => {
+          {detailFromRecommendation && (() => {
             const explicitTopReasons = selectedCar.explanation?.top_reasons || [];
             const explicitMoreReasons = selectedCar.explanation?.more_reasons || [];
             const fallbackReasons = buildQuizReasons(answers, selectedCar);
@@ -3246,10 +3808,124 @@ export default function App() {
                 <div className="admin-grid admin-grid-analytics">
                   <article className="admin-card">
                     <div className="admin-card-head">
-                      <h3>Top Saved Variants</h3>
+                      <h3>Top Saved Variants Time Series</h3>
                     </div>
+                    <div className="admin-analytics-filters">
+                      <label className="admin-filter-field">
+                        <span>From</span>
+                        <input
+                          type="date"
+                          value={analyticsRange.start_date}
+                          onChange={(e) => setAnalyticsRange((prev) => ({ ...prev, start_date: e.target.value }))}
+                        />
+                      </label>
+                      <label className="admin-filter-field">
+                        <span>To</span>
+                        <input
+                          type="date"
+                          value={analyticsRange.end_date}
+                          onChange={(e) => setAnalyticsRange((prev) => ({ ...prev, end_date: e.target.value }))}
+                        />
+                      </label>
+                      <label className="admin-filter-field">
+                        <span>Bucket</span>
+                        <select
+                          value={analyticsRange.granularity}
+                          onChange={(e) => setAnalyticsRange((prev) => ({ ...prev, granularity: e.target.value }))}
+                        >
+                          <option value="day">Daily</option>
+                          <option value="week">Weekly</option>
+                          <option value="month">Monthly</option>
+                        </select>
+                      </label>
+                      <label className="admin-filter-field">
+                        <span>Top Variants</span>
+                        <select
+                          value={analyticsRange.top_n}
+                          onChange={(e) => setAnalyticsRange((prev) => ({ ...prev, top_n: Number(e.target.value) }))}
+                        >
+                          <option value={3}>Top 3</option>
+                          <option value={5}>Top 5</option>
+                          <option value={8}>Top 8</option>
+                          <option value={10}>Top 10</option>
+                        </select>
+                      </label>
+                    </div>
+                    {adminAnalyticsRangeLoading && <p className="muted-text">Loading analytics...</p>}
+                    {!!adminAnalyticsRangeError && <p className="auth-error">{adminAnalyticsRangeError}</p>}
+                    {hasSavedTimeseries && savedVariantTimeSeries.length && savedVariantTimeBuckets.length ? (
+                      <div className="admin-line-chart admin-line-chart-variants">
+                        <svg viewBox={`0 0 ${chartWidth} ${chartHeight}`} role="img" aria-label="Top saved variants time series">
+                          {variantYAxisTicks.map((tick) => (
+                            <g key={`variant-y-tick-${tick}`}>
+                              <line
+                                className="chart-grid"
+                                x1={variantPadLeft}
+                                y1={variantY(tick)}
+                                x2={variantPadLeft + variantInnerW}
+                                y2={variantY(tick)}
+                              />
+                              <text className="chart-axis-text" x={variantPadLeft - 6} y={variantY(tick) + 3} textAnchor="end">
+                                {tick}
+                              </text>
+                            </g>
+                          ))}
+                          {savedVariantTimeSeries.map((row, seriesIdx) =>
+                            (row.counts || []).map((value, bucketIdx) => {
+                              const v = Number(value || 0);
+                              if (v <= 0) return null;
+                              const height = (v / variantTrendMax) * variantInnerH;
+                              const x =
+                                variantPadLeft +
+                                bucketIdx * variantGroupWidth +
+                                variantBarGap +
+                                seriesIdx * (variantBarWidth + variantBarGap);
+                              const y = variantPadTop + variantInnerH - height;
+                              return (
+                                <rect
+                                  key={`variant-bar-${row.variant_key}-${bucketIdx}`}
+                                  x={x}
+                                  y={y}
+                                  width={variantBarWidth}
+                                  height={height}
+                                  rx={2}
+                                  ry={2}
+                                  fill={variantLineColors[seriesIdx % variantLineColors.length]}
+                                />
+                              );
+                            })
+                          )}
+                          {variantXTicks.map((bucketIdx) => (
+                            <text
+                              key={`variant-x-tick-${bucketIdx}`}
+                              className="chart-x-text"
+                              x={variantPadLeft + bucketIdx * variantGroupWidth + variantGroupWidth / 2}
+                              y={chartHeight - 4}
+                              textAnchor="middle"
+                            >
+                              {trendLabel(savedVariantTimeBuckets[bucketIdx])}
+                            </text>
+                          ))}
+                        </svg>
+                        <div className="admin-chart-legend admin-chart-legend-wrap">
+                          {savedVariantTimeSeries.map((row, idx) => (
+                            <span key={`variant-legend-${row.variant_key}`} className="legend-item">
+                              <i className="legend-dot" style={{ background: variantLineColors[idx % variantLineColors.length] }} />
+                              {variantLabelFromKey(row.variant_key)}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    ) : hasSavedTimeseries ? (
+                      !adminAnalyticsRangeLoading && <p className="muted-text">No save data for selected time range.</p>
+                    ) : (
+                      !adminAnalyticsRangeLoading && (
+                        <p className="muted-text">Time-series data is unavailable from current backend response.</p>
+                      )
+                    )}
+                    <h4 className="admin-subsection-title">Total Saves in Selected Range</h4>
                     <div className="admin-chart">
-                      {topSavedVariants.map((r) => (
+                      {topSavedVariantsAligned.map((r) => (
                         <div className="admin-bar-row" key={`save-${r.variant_key}`}>
                           <span className="bar-label">{variantLabelFromKey(r.variant_key)}</span>
                           <div className="bar-track">
@@ -3261,58 +3937,173 @@ export default function App() {
                           <span className="bar-value">{r.cnt}</span>
                         </div>
                       ))}
-                      {!topSavedVariants.length && <p className="muted-text">No save data yet.</p>}
+                      {!topSavedVariantsAligned.length && !adminAnalyticsRangeLoading && <p className="muted-text">No save data yet.</p>}
                     </div>
                   </article>
 
                   <article className="admin-card">
                     <div className="admin-card-head">
-                      <h3>Conversion by Quiz Segment</h3>
+                      <h3>Most Booked Cars Timeline</h3>
                     </div>
+                    <p className="muted-text">Uses the same From/To/Bucket/Top filters as Top Saved Variants.</p>
+                    {hasBookedTimeseries && bookedVariantTimeSeries.length && bookedVariantTimeBuckets.length ? (
+                      <div className="admin-line-chart admin-line-chart-variants">
+                        <svg viewBox={`0 0 ${chartWidth} ${chartHeight}`} role="img" aria-label="Most booked cars time series">
+                          {bookedYAxisTicks.map((tick) => (
+                            <g key={`booked-y-tick-${tick}`}>
+                              <line
+                                className="chart-grid"
+                                x1={bookedPadLeft}
+                                y1={bookedY(tick)}
+                                x2={bookedPadLeft + bookedInnerW}
+                                y2={bookedY(tick)}
+                              />
+                              <text className="chart-axis-text" x={bookedPadLeft - 6} y={bookedY(tick) + 3} textAnchor="end">
+                                {tick}
+                              </text>
+                            </g>
+                          ))}
+                          {bookedVariantTimeSeries.map((row, seriesIdx) =>
+                            (row.counts || []).map((value, bucketIdx) => {
+                              const v = Number(value || 0);
+                              if (v <= 0) return null;
+                              const height = (v / bookedTrendMax) * bookedInnerH;
+                              const x =
+                                bookedPadLeft +
+                                bucketIdx * bookedGroupWidth +
+                                bookedBarGap +
+                                seriesIdx * (bookedBarWidth + bookedBarGap);
+                              const y = bookedPadTop + bookedInnerH - height;
+                              return (
+                                <rect
+                                  key={`booked-bar-${row.variant_key}-${bucketIdx}`}
+                                  x={x}
+                                  y={y}
+                                  width={bookedBarWidth}
+                                  height={height}
+                                  rx={2}
+                                  ry={2}
+                                  fill={variantLineColors[seriesIdx % variantLineColors.length]}
+                                />
+                              );
+                            })
+                          )}
+                          {bookedXTicks.map((bucketIdx) => (
+                            <text
+                              key={`booked-x-tick-${bucketIdx}`}
+                              className="chart-x-text"
+                              x={bookedPadLeft + bucketIdx * bookedGroupWidth + bookedGroupWidth / 2}
+                              y={chartHeight - 4}
+                              textAnchor="middle"
+                            >
+                              {trendLabel(bookedVariantTimeBuckets[bucketIdx])}
+                            </text>
+                          ))}
+                        </svg>
+                        <div className="admin-chart-legend admin-chart-legend-wrap">
+                          {bookedVariantTimeSeries.map((row, idx) => (
+                            <span key={`booked-legend-${row.variant_key}`} className="legend-item">
+                              <i className="legend-dot" style={{ background: variantLineColors[idx % variantLineColors.length] }} />
+                              {variantLabelFromKey(row.variant_key)}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    ) : hasBookedTimeseries ? (
+                      !adminAnalyticsRangeLoading && <p className="muted-text">No booking data for selected time range.</p>
+                    ) : (
+                      !adminAnalyticsRangeLoading && (
+                        <p className="muted-text">Booking time-series data is unavailable from current backend response.</p>
+                      )
+                    )}
+                    <h4 className="admin-subsection-title">Total Bookings in Selected Range</h4>
                     <div className="admin-chart">
-                      {conversionSegments.map((row) => (
-                        <div className="admin-bar-row" key={row.segment}>
-                          <span className="bar-label">{row.segment}</span>
+                      {topBookedVariantsAligned.map((row) => (
+                        <div className="admin-bar-row" key={`booked-${row.variant_key}`}>
+                          <span className="bar-label">{variantLabelFromKey(row.variant_key)}</span>
                           <div className="bar-track">
                             <span
                               className="bar-fill"
-                              style={{ width: `${(Number(row.conversion_rate || 0) / maxConversionRate) * 100}%` }}
+                              style={{ width: `${(Number(row.cnt || 0) / maxBookedCount) * 100}%` }}
                             />
                           </div>
-                          <span className="bar-value">{row.conversion_rate}%</span>
+                          <span className="bar-value">{row.cnt}</span>
                         </div>
                       ))}
-                      {!conversionSegments.length && <p className="muted-text">No conversion data yet.</p>}
+                      {!topBookedVariantsAligned.length && <p className="muted-text">No booking data yet.</p>}
                     </div>
                   </article>
                 </div>
 
                 <article className="admin-card">
                   <div className="admin-card-head">
-                    <h3>Impressions vs Saves Trend</h3>
+                    <h3>Recommendation Funnel Trend</h3>
                   </div>
-                  {impressionsTrend.length ? (
+                  {funnelTrend.length ? (
                     <div className="admin-line-chart">
-                      <svg viewBox={`0 0 ${chartWidth} ${chartHeight}`} role="img" aria-label="Impressions and saves trend">
-                        <polyline
-                          className="line impressions"
-                          fill="none"
-                          points={trendLine('impressions')}
-                        />
-                        <polyline
-                          className="line saves"
-                          fill="none"
-                          points={trendLine('saves')}
-                        />
+                      <svg viewBox={`0 0 ${chartWidth} ${chartHeight}`} role="img" aria-label="Recommendation funnel trend">
+                        {funnelYAxisTicks.map((tick) => (
+                          <g key={`funnel-y-tick-${tick}`}>
+                            <line
+                              className="chart-grid"
+                              x1={funnelPadLeft}
+                              y1={funnelY(tick)}
+                              x2={funnelPadLeft + funnelInnerW}
+                              y2={funnelY(tick)}
+                            />
+                            <text className="chart-axis-text" x={funnelPadLeft - 6} y={funnelY(tick) + 3} textAnchor="end">
+                              {tick}
+                            </text>
+                          </g>
+                        ))}
+                        {funnelTrend.map((row, bucketIdx) =>
+                          funnelSeries.map((series, seriesIdx) => {
+                            const value = Number(row[series.key] || 0);
+                            if (value <= 0) return null;
+                            const height = (value / funnelMaxCount) * funnelInnerH;
+                            const x =
+                              funnelPadLeft +
+                              bucketIdx * funnelGroupWidth +
+                              funnelBarGap +
+                              seriesIdx * (funnelBarWidth + funnelBarGap);
+                            const y = funnelPadTop + funnelInnerH - height;
+                            return (
+                              <rect
+                                key={`funnel-${series.key}-${bucketIdx}`}
+                                x={x}
+                                y={y}
+                                width={funnelBarWidth}
+                                height={height}
+                                rx={2}
+                                ry={2}
+                                fill={series.color}
+                              />
+                            );
+                          })
+                        )}
+                        {funnelXTicks.map((bucketIdx) => (
+                          <text
+                            key={`funnel-x-tick-${bucketIdx}`}
+                            className="chart-x-text"
+                            x={funnelPadLeft + bucketIdx * funnelGroupWidth + funnelGroupWidth / 2}
+                            y={chartHeight - 4}
+                            textAnchor="middle"
+                          >
+                            {trendLabel(funnelTrend[bucketIdx]?.date)}
+                          </text>
+                        ))}
                       </svg>
                       <div className="admin-chart-legend">
-                        <span className="legend-item"><i className="legend-dot impressions" />Impressions</span>
-                        <span className="legend-item"><i className="legend-dot saves" />Saves</span>
+                        {funnelSeries.map((s) => (
+                          <span className="legend-item" key={`funnel-legend-${s.key}`}>
+                            <i className="legend-dot" style={{ background: s.color }} />
+                            {s.label}
+                          </span>
+                        ))}
                       </div>
-                      <div className="admin-chart-axis">
-                        <span>{trendLabel(trendStart)}</span>
-                        <span>{trendLabel(trendMid)}</span>
-                        <span>{trendLabel(trendEnd)}</span>
+                      <div className="admin-funnel-metrics">
+                        <span>Avg Save Rate: {avgSaveRate.toFixed(2)}%</span>
+                        <span>Avg Booking Rate: {avgBookingRate.toFixed(2)}%</span>
                       </div>
                     </div>
                   ) : (
@@ -3399,10 +4190,33 @@ export default function App() {
                     </select>
                     <input placeholder="Price Text" value={promoForm.price_text} onChange={(e) => setPromoForm((p) => ({ ...p, price_text: e.target.value }))} />
                     <input placeholder="Badge Text" value={promoForm.badge_text} onChange={(e) => setPromoForm((p) => ({ ...p, badge_text: e.target.value }))} />
-                    <input placeholder="Image URL" value={promoForm.image_url} onChange={(e) => setPromoForm((p) => ({ ...p, image_url: e.target.value }))} />
                     <input placeholder="Start Date (YYYY-MM-DD)" value={promoForm.start_date} onChange={(e) => setPromoForm((p) => ({ ...p, start_date: e.target.value }))} />
                     <input placeholder="End Date (YYYY-MM-DD)" value={promoForm.end_date} onChange={(e) => setPromoForm((p) => ({ ...p, end_date: e.target.value }))} />
                     <input placeholder="Description" value={promoForm.description} onChange={(e) => setPromoForm((p) => ({ ...p, description: e.target.value }))} />
+                    <div className="promo-upload-block">
+                      <label htmlFor="promo-image-upload" className="promo-upload-label">Upload photo from device</label>
+                      <input
+                        id="promo-image-upload"
+                        ref={promoImageInputRef}
+                        type="file"
+                        accept="image/*"
+                        onChange={handlePromotionImageUpload}
+                      />
+                      <div className="promo-upload-meta">
+                        <span>{promoImageName ? `Selected: ${promoImageName}` : 'Supported: PNG, JPG, WEBP (max 3 MB)'}</span>
+                        <button
+                          type="button"
+                          className="promo-upload-clear"
+                          onClick={clearPromotionImage}
+                          disabled={!promoForm.image_url}
+                        >
+                          Clear Image
+                        </button>
+                      </div>
+                      {!!promoForm.image_url && (
+                        <img className="promo-upload-preview" src={promoForm.image_url} alt="Promotion preview" />
+                      )}
+                    </div>
                     <button className="btn black full" type="submit">Publish Promotion</button>
                   </form>
                 </article>

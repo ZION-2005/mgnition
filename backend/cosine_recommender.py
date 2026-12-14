@@ -175,6 +175,12 @@ LEARNED_PROFILE_PATH = Path(
 )
 DEFAULT_HYBRID_ALPHA = float(os.getenv("HYBRID_ALPHA", "0.7"))
 DEFAULT_MIN_SAMPLES = int(os.getenv("PROFILE_MIN_SAMPLES", "3"))
+DEFAULT_SECTION_WEIGHTS: Dict[str, float] = {
+    "occupation": 0.30,
+    "hobbies": 0.25,
+    "usage": 0.25,
+    "daily_distance": 0.20,
+}
 
 
 def _norm_label(s: Any) -> str:
@@ -288,6 +294,26 @@ def _global_profile() -> Dict[str, float]:
     return gp if isinstance(gp, dict) else {}
 
 
+def _section_weights_from_meta() -> Dict[str, float]:
+    weights = dict(DEFAULT_SECTION_WEIGHTS)
+    meta_weights = _profile_meta_value("section_weights", None)
+    if not isinstance(meta_weights, dict):
+        return weights
+
+    for key in DEFAULT_SECTION_WEIGHTS:
+        try:
+            val = float(meta_weights.get(key, weights[key]))
+        except Exception:
+            continue
+        if val >= 0:
+            weights[key] = val
+
+    total = float(sum(weights.values()))
+    if total <= 0:
+        return dict(DEFAULT_SECTION_WEIGHTS)
+    return {k: float(v) / total for k, v in weights.items()}
+
+
 def _blend_profiles(
     rule_profile: Mapping[str, float],
     learned_profile: Mapping[str, float],
@@ -397,12 +423,7 @@ def build_user_vector_from_quiz(
     debug: bool = False,
 ) -> Tuple[Dict[str, float], List[float], List[str]]:
     if section_weights is None:
-        section_weights = {
-            "occupation": 0.30,
-            "hobbies": 0.25,
-            "usage": 0.25,
-            "daily_distance": 0.20,
-        }
+        section_weights = _section_weights_from_meta()
 
     occupation = user_input.get("occupation") or "Others"
     hobbies = user_input.get("hobbies") or []

@@ -97,6 +97,10 @@ def train(csv_path, out_path):
     df = pd.read_csv(csv_path)
     colmap = build_colmap(df)
 
+
+# xs = list of feature dicts
+# ys = list of labels
+
     xs = []
     ys = []
     for _, row in df.iterrows():
