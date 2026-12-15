@@ -2612,8 +2612,11 @@ export default function App() {
       setToken(data.token);
       setCurrentUser(data.user);
       setActiveNav('Home');
-      setPage('onboarding');
-    } catch (err) {
+      if (data.user?.is_admin) {
+        setPage('home');
+      } else {
+        setPage('onboarding');
+      }    } catch (err) {
       setAuthError(err.message);
     } finally {
       setAuthLoading(false);
@@ -3441,6 +3444,7 @@ export default function App() {
                         car={car}
                         onView={handleViewDetails}
                         onCompare={isGuest ? null : handleAddToCompare}
+                        isCompared={compareCars.some((item) => item.key === buildComparisonItem(car).key)}
                         onSave={isGuest ? null : handleToggleSave}
                         isSaved={savedKeySet.has(car.variant_key) || savedKeySet.has(String(car.model || '').toLowerCase())}
                       />
@@ -3477,12 +3481,13 @@ export default function App() {
                   <div className="cards three">
                     {homeRecommendations.map((car) => (
                       <CarCard
-                        key={savedCarKey(car)}
-                        car={car}
-                        onView={(value) => handleViewDetails(value, { source: 'recommended' })}
-                        onCompare={isGuest ? null : handleAddToCompare}
-                        onSave={isGuest ? null : handleToggleSave}
-                        isSaved={savedKeySet.has(car.variant_key) || savedKeySet.has(String(car.model || '').toLowerCase())}
+                      key={savedCarKey(car)}
+                      car={car}
+                      onView={(value) => handleViewDetails(value, { source: 'recommended' })}
+                      onCompare={isGuest ? null : handleAddToCompare}
+                      isCompared={compareCars.some((item) => item.key === buildComparisonItem(car).key)}
+                      onSave={isGuest ? null : handleToggleSave}
+                      isSaved={savedKeySet.has(car.variant_key) || savedKeySet.has(String(car.model || '').toLowerCase())}
                       />
                     ))}
                   </div>
@@ -3514,6 +3519,7 @@ export default function App() {
                       car={car}
                       onView={handleViewDetails}
                       onCompare={isGuest ? null : handleAddToCompare}
+                      isCompared={compareCars.some((item) => item.key === buildComparisonItem(car).key)}
                       onSave={isGuest ? null : handleToggleSave}
                       isSaved={savedKeySet.has(car.variant_key) || savedKeySet.has(String(car.model || '').toLowerCase())}
                     />
@@ -3668,6 +3674,7 @@ export default function App() {
                     car={car}
                     onView={(value) => handleViewDetails(value, { source: 'recommended' })}
                     onCompare={isGuest ? null : handleAddToCompare}
+                    isCompared={compareCars.some((item) => item.key === buildComparisonItem(car).key)}
                     onSave={isGuest ? null : handleToggleSave}
                     isSaved={savedKeySet.has(car.variant_key) || savedKeySet.has(String(car.model || '').toLowerCase())}
                   />
@@ -4103,10 +4110,33 @@ export default function App() {
             </button>
             {!isGuest && (
               <>
-                <button className="btn light" onClick={() => handleAddToCompare(selectedDetailVariantForCompare || selectedCar)} type="button">
-                  Add Selected Variant to Compare
-                </button>
                 <button
+                className={`btn light ${
+                  compareCars.some(
+                    (item) => item.key === buildComparisonItem(
+                      selectedDetailVariantForCompare || selectedCar
+                    ).key
+                  ) ? 'compare-added' : ''
+                }`}
+                onClick={() =>
+                  handleAddToCompare(selectedDetailVariantForCompare || selectedCar)
+                }
+                disabled={compareCars.some(
+                  (item) => item.key === buildComparisonItem(
+                    selectedDetailVariantForCompare || selectedCar
+                  ).key
+                )}
+                type="button"
+                >
+                  {compareCars.some(
+                    (item) => item.key === buildComparisonItem(
+                      selectedDetailVariantForCompare || selectedCar
+                    ).key
+                  )
+                  ? '✓ Selected Variant Added to Compare'
+                  : 'Add Selected Variant to Compare'}
+                  </button>
+                  <button
                   className="btn light"
                   onClick={() => {
                     setActiveNav('Compare');
@@ -5555,7 +5585,7 @@ function TopBar({ active, navItems, onNav, onAuth, currentUser, onProfile, onLog
   );
 }
 
-function CarCard({ car, onView, onCompare, onSave, isSaved }) {
+function CarCard({ car, onView, onCompare, onSave, isSaved, isCompared }) {
   const reasons = (car.explanation?.top_reasons || []).slice(0, 2);
   const meta = [
     car.fuel && String(car.fuel),
@@ -5602,10 +5632,14 @@ function CarCard({ car, onView, onCompare, onSave, isSaved }) {
           View Details
         </button>
         {onCompare && (
-          <button className="btn light" onClick={() => onCompare(car)} type="button">
-            Add to Compare
-          </button>
-        )}
+        <button
+        className={`btn light ${isCompared ? 'compare-added' : ''}`}
+        onClick={() => onCompare(car)}
+        disabled={isCompared}
+        type="button">
+        {isCompared ? '✓ Added to Compare' : 'Add to Compare'}
+        </button>
+)}
       </div>
     </article>
   );

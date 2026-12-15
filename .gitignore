@@ -19,3 +19,13 @@ backend/data/surveys/raw/
 # Swap files
 *.swp
 *.swo
+
+# Environment variables
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Local Python environments
+backend/venv/
+backend/venv311/
