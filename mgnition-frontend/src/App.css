@@ -3353,3 +3353,12 @@ h6 {
     transition: none;
   }
 }
+  /* Added to Compare button */
+.btn.compare-added,
+.btn.compare-added:disabled {
+  background-color: #e8f5e9;
+  color: #2e7d32;
+  border: 1px solid #2e7d32;
+  cursor: default;
+  opacity: 1;
+}
